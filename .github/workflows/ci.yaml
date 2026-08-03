@@ -1,44 +1,97 @@
-name: CI Pipeline
+name: CI
 
+# Trigger for any PR that is opened, updated (new commits pushed), or reopened
+# against main/develop. This satisfies "runs on any PR created or updated."
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
     branches:
       - main
-    types: [opened, synchronize, reopened, edited]
-    paths:
-      - 'codebase/rdicidr-0.1.0/**'
-      - '.github/workflows/ci.yaml'
+      - develop
+
+# Cancel superseded runs when new commits land on the same PR, so feedback
+# reflects only the latest code.
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
-  build:
-    name: Install, Lint, Test & Build
+  ci:
+    name: Install, Lint, Test, Build
     runs-on: ubuntu-latest
 
     steps:
-      - name: Check out code
+      - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version-file: 'codebase/rdicidr-0.1.0/.nvmrc'
+          node-version: '20'
           cache: 'npm'
-          cache-dependency-path: codebase/rdicidr-0.1.0/package-lock.json
 
+      # --- Step 1: Install dependencies ---
       - name: Install dependencies
-        working-directory: codebase/rdicidr-0.1.0
-        run: npm install --legacy-peer-deps
+        id: install
+        run: npm install
 
-      - name: Run linter (ESLint)
-        working-directory: codebase/rdicidr-0.1.0
+      # --- Step 2: Linter (ESLint) ---
+      - name: Run ESLint
+        id: lint
         run: npm run lint
 
-      - name: Run tests (Jest)
-        working-directory: codebase/rdicidr-0.1.0
-        env:
-          CI: true
-        run: npm run test
+      # --- Step 3: Test (Jest) ---
+      - name: Run tests
+        id: test
+        run: CI=true npm run test
 
+      # --- Step 4: Build ---
       - name: Build application
-        working-directory: codebase/rdicidr-0.1.0
+        id: build
         run: npm run build
+
+      # Upload build artifacts and test coverage so reviewers can inspect
+      # output directly from the PR checks tab, even on failure of a later step.
+      - name: Upload build artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/
+
+      # Per-step pass/fail feedback posted as a PR comment, so reviewers see
+      # a single readable summary in addition to the native checks UI.
+      - name: Post pipeline summary
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const steps = {
+              'Install dependencies': '${{ steps.install.outcome }}',
+              'Lint (ESLint)': '${{ steps.lint.outcome }}',
+              'Test (Jest)': '${{ steps.test.outcome }}',
+              'Build': '${{ steps.build.outcome }}'
+            };
+
+            const icon = (o) => o === 'success' ? '✅' : o === 'skipped' ? '⏭️' : '❌';
+
+            let body = `### CI Pipeline Results\n\n`;
+            body += `| Step | Result |\n|---|---|\n`;
+            for (const [name, outcome] of Object.entries(steps)) {
+              body += `| ${name} | ${icon(outcome)} ${outcome} |\n`;
+            }
+            body += `\n[View full run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
